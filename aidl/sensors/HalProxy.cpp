@@ -94,9 +94,6 @@ struct FusedAlsState {
     bool backValueValid = false;
     float frontLux = 0.0f;
     float backLux = 0.0f;
-    // The under-display sensor reads 0 until the display feeds it frames;
-    // only trust it once it has produced a real value.
-    bool frontEverNonZero = false;
     int64_t frontTimestamp = 0;
     int64_t backTimestamp = 0;
     bool lastOutputValid = false;
@@ -145,27 +142,6 @@ void restoreFusedEventStateLocked(const FusedAlsState& state) {
     gFusedAls.lastOutputValid = state.lastOutputValid;
     gFusedAls.lastOutputLux = state.lastOutputLux;
     gFusedAls.lastOutputTimestamp = state.lastOutputTimestamp;
-}
-
-// Front-first fusion: the front (under-display) sensor drives auto-brightness so
-// covering it dims the screen. The rear sensor only takes over in very bright
-// light, where the panel shades the front sensor, or while the front sensor has
-// not produced any data yet.
-constexpr float kRearBoostLux = 1000.0f;
-
-float computeFusedLuxLocked() {
-    const bool front = gFusedAls.frontValueValid;
-    const bool back = gFusedAls.backValueValid;
-    if (front && back) {
-        if (!gFusedAls.frontEverNonZero) {
-            return std::max(gFusedAls.frontLux, gFusedAls.backLux);
-        }
-        if (gFusedAls.backLux >= kRearBoostLux && gFusedAls.backLux > gFusedAls.frontLux) {
-            return gFusedAls.backLux;
-        }
-        return gFusedAls.frontLux;
-    }
-    return front ? gFusedAls.frontLux : gFusedAls.backLux;
 }
 
 V2_1::Event makeFusedAlsEventLocked(float lux, int64_t timestamp) {
@@ -539,7 +515,9 @@ Return<Result> HalProxy::activate(int32_t sensorHandle, bool enabled) {
 
                 if ((gFusedAls.frontValueValid || gFusedAls.backValueValid) &&
                     !gFusedAls.lastOutputValid) {
-                    const float fusedLux = computeFusedLuxLocked();
+                    const float fusedLux = gFusedAls.frontValueValid && gFusedAls.backValueValid
+                            ? std::max(gFusedAls.frontLux, gFusedAls.backLux)
+                            : gFusedAls.frontValueValid ? gFusedAls.frontLux : gFusedAls.backLux;
                     const int64_t timestamp = gFusedAls.frontValueValid &&
                                     gFusedAls.backValueValid
                             ? std::max(gFusedAls.frontTimestamp, gFusedAls.backTimestamp)
@@ -1682,11 +1660,12 @@ void HalProxy::postEventsToMessageQueue(const std::vector<Event>& events, size_t
 
         valueValid = true;
         sourceLux = lux;
-        if (isFront && lux > 0.0f) gFusedAls.frontEverNonZero = true;
         sourceTimestamp = event.timestamp;
         if (!gFusedAls.active) continue;
 
-        const float fusedLux = computeFusedLuxLocked();
+        const float fusedLux = gFusedAls.frontValueValid && gFusedAls.backValueValid
+                ? std::max(gFusedAls.frontLux, gFusedAls.backLux)
+                : gFusedAls.frontValueValid ? gFusedAls.frontLux : gFusedAls.backLux;
         if (!gFusedAls.lastOutputValid || fusedLux != gFusedAls.lastOutputLux) {
             Event fusedEvent = makeFusedAlsEventLocked(fusedLux, event.timestamp);
             if (fusedEvent.sensorHandle == gFusedAls.fusedHandle) {
