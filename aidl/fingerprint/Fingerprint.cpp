@@ -15,6 +15,10 @@
 #include <android-base/properties.h>
 #include <android-base/strings.h>
 
+#include <algorithm>
+#include <vector>
+
+using ::android::base::GetProperty;
 using ::android::base::SetProperty;
 
 namespace aidl::android::hardware::biometrics::fingerprint {
@@ -33,8 +37,9 @@ typedef struct fingerprint_hal {
 } fingerprint_hal_t;
 
 static const fingerprint_hal_t kModules[] = {
-        {"fortsense"},  {"fpc"},         {"fpc_fod"}, {"goodix"}, {"goodix:gf_fingerprint"},
-        {"goodix_fod"}, {"goodix_fod6"}, {"jiiov"},   {"silead"}, {"syna"},
+        {"fortsense"},  {"fpc"},         {"fpc_fod"},   {"goodix"}, {"goodix:gf_fingerprint"},
+        {"goodix_fod"}, {"goodix_fod6"}, {"goodix_us"}, {"jiiov"},  {"qcom_us"},
+        {"silead"},     {"syna"},
 };
 
 }  // namespace
@@ -48,7 +53,18 @@ Fingerprint::Fingerprint(std::shared_ptr<FingerprintConfig> config) : mConfig(st
     if (mDevice) {
         ALOGI("fingerprint HAL already opened");
     } else {
-        for (auto& [module] : kModules) {
+        // Opening a module initializes its sensor even when another one is
+        // fitted, so start with the module that was opened last time.
+        const std::string lastVendor = GetProperty("persist.vendor.sys.fp.vendor", "");
+        std::vector<std::string> modules;
+        for (const auto& [module] : kModules) {
+            modules.emplace_back(module);
+        }
+        std::stable_partition(modules.begin(), modules.end(), [&](const std::string& module) {
+            return ::android::base::Split(module, ":")[0] == lastVendor;
+        });
+
+        for (const auto& module : modules) {
             std::string class_name;
             std::string class_module_id;
 
@@ -210,6 +226,13 @@ void Fingerprint::notify(const fingerprint_msg_t* msg) {
 }
 
 ndk::ScopedAStatus Fingerprint::getSensorProps(std::vector<SensorProps>* out) {
+    // Without a HAL module there is no sensor, and sessions can't be created.
+    if (!mDevice) {
+        ALOGE("No fingerprint HAL module, not advertising a sensor");
+        *out = {};
+        return ndk::ScopedAStatus::ok();
+    }
+
     std::vector<common::ComponentInfo> componentInfo = {
             {HW_COMPONENT_ID, HW_VERSION, FW_VERSION, SERIAL_NUMBER, "" /* softwareVersion */},
             {SW_COMPONENT_ID, "" /* hardwareVersion */, "" /* firmwareVersion */,

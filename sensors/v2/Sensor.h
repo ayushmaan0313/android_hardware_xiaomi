@@ -112,6 +112,7 @@ class SysfsPollingOneShotSensor : public OneShotSensor {
     virtual void run() override;
 
     std::ofstream mEnableStream;
+    std::string mEnablePath;
 
   private:
     void interruptPoll();
@@ -119,7 +120,6 @@ class SysfsPollingOneShotSensor : public OneShotSensor {
     struct pollfd mPolls[2];
     int mWaitPipeFd[2];
     int mPollFd;
-    std::string mEnablePath;
     std::once_flag mEnableOpenOnce;
 };
 
@@ -154,6 +154,7 @@ class UdfpsSensor : public SysfsPollingOneShotSensor {
                   "org.lineageos.sensor.udfps",
                   static_cast<SensorType>(static_cast<int32_t>(SensorType::DEVICE_PRIVATE_BASE) +
                                           3)) {}
+    void writeEnable(bool enable) override;
     virtual void fillEventData(Event& event);
     virtual bool readFd(const int fd);
 

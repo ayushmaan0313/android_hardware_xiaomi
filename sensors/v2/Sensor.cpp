@@ -16,6 +16,9 @@
 
 #include "Sensor.h"
 
+#include <android/binder_ibinder.h>
+#include <android/binder_manager.h>
+#include <android/binder_parcel.h>
 #include <hardware/sensors.h>
 #include <log/log.h>
 #include <utils/SystemClock.h>
@@ -23,6 +26,84 @@
 #include <cmath>
 
 namespace {
+
+constexpr const char* kTouchFeatureService = "vendor.xiaomi.hw.touchfeature.ITouchFeature/default";
+constexpr const char* kTouchFeatureDescriptor = "vendor.xiaomi.hw.touchfeature.ITouchFeature";
+constexpr int32_t kTouchIdMain = 0;
+constexpr int32_t kTouchModeFodEnable = 10;
+constexpr transaction_code_t kTransactionSetModeValue = FIRST_CALL_TRANSACTION + 8;
+
+void* noopOnCreate(void* args) {
+    return args;
+}
+
+void noopOnDestroy(void* /* userData */) {}
+
+binder_status_t noopOnTransact(AIBinder* /* binder */, transaction_code_t /* code */,
+                               const AParcel* /* in */, AParcel* /* out */) {
+    return STATUS_UNKNOWN_TRANSACTION;
+}
+
+bool setTouchFeatureMode(int32_t touchId, int32_t mode, int32_t value) {
+    static AIBinder_Class* touchFeatureClass = AIBinder_Class_define(
+            kTouchFeatureDescriptor, noopOnCreate, noopOnDestroy, noopOnTransact);
+    if (!touchFeatureClass) {
+        ALOGE("Failed to define TouchFeature AIBinder class");
+        return false;
+    }
+
+    AIBinder* binder = AServiceManager_checkService(kTouchFeatureService);
+    if (!binder && AServiceManager_isDeclared(kTouchFeatureService)) {
+        binder = AServiceManager_waitForService(kTouchFeatureService);
+    }
+    if (!binder) {
+        ALOGE("TouchFeature service %s unavailable", kTouchFeatureService);
+        return false;
+    }
+
+    bool ok = false;
+    AParcel* in = nullptr;
+    AParcel* out = nullptr;
+    if (!AIBinder_associateClass(binder, touchFeatureClass)) {
+        ALOGE("Failed to associate TouchFeature binder class");
+        goto cleanup;
+    }
+
+    if (AIBinder_prepareTransaction(binder, &in) != STATUS_OK) {
+        ALOGE("Failed to prepare TouchFeature transaction");
+        goto cleanup;
+    }
+    if (AParcel_writeInt32(in, touchId) != STATUS_OK ||
+        AParcel_writeInt32(in, mode) != STATUS_OK ||
+        AParcel_writeInt32(in, value) != STATUS_OK) {
+        ALOGE("Failed to marshal TouchFeature setModeValue args");
+        AParcel_delete(in);
+        goto cleanup;
+    }
+
+    // AIBinder_transact takes ownership of `in` even on failure.
+    if (AIBinder_transact(binder, kTransactionSetModeValue, &in, &out, 0) != STATUS_OK) {
+        ALOGE("TouchFeature setModeValue(%d, %d, %d) transact failed", touchId, mode, value);
+        goto cleanup;
+    }
+
+    if (out) {
+        int32_t exception = -1;
+        if (AParcel_readInt32(out, &exception) == STATUS_OK && exception == 0) {
+            ok = true;
+        } else {
+            ALOGE("TouchFeature setModeValue(%d, %d, %d) binder exception=%d", touchId, mode,
+                  value, exception);
+        }
+    }
+
+cleanup:
+    if (out) {
+        AParcel_delete(out);
+    }
+    AIBinder_decStrong(binder);
+    return ok;
+}
 
 static bool readBool(int fd, bool seek) {
     char c;
@@ -265,11 +346,15 @@ SysfsPollingOneShotSensor::~SysfsPollingOneShotSensor() {
 }
 
 void SysfsPollingOneShotSensor::writeEnable(bool enable) {
-    std::call_once(mEnableOpenOnce, [&] { mEnableStream.open(mEnablePath); });
+    std::call_once(mEnableOpenOnce, [&] {
+        if (!mEnablePath.empty() && access(mEnablePath.c_str(), W_OK) == 0) {
+            mEnableStream.open(mEnablePath);
+        }
+    });
 
-    if (mEnableStream) {
+    if (mEnableStream.is_open() && mEnableStream) {
         mEnableStream << (enable ? '1' : '0') << std::flush;
-    } else {
+    } else if (!mEnablePath.empty() && access(mEnablePath.c_str(), F_OK) == 0) {
         ALOGE("Failed to write enable to %s", mEnablePath.c_str());
     }
 }
@@ -361,6 +446,16 @@ void SysfsPollingOneShotSensor::fillEventData(Event& event) {
 
 bool SysfsPollingOneShotSensor::readFd(const int fd) {
     return readBool(fd, true /* seek */);
+}
+
+void UdfpsSensor::writeEnable(bool enable) {
+    if (!mEnablePath.empty() && access(mEnablePath.c_str(), W_OK) == 0) {
+        SysfsPollingOneShotSensor::writeEnable(enable);
+        return;
+    }
+    if (!setTouchFeatureMode(kTouchIdMain, kTouchModeFodEnable, enable ? 1 : 0)) {
+        ALOGE("Failed to toggle TouchFeature FOD mode (%d)", enable ? 1 : 0);
+    }
 }
 
 void UdfpsSensor::fillEventData(Event& event) {
